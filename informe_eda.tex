@@ -1,0 +1,170 @@
+\documentclass[acmlarge]{acmart}
+
+\setcopyright{none}
+\settopmatter{printacmref=false}
+\citestyle{acmauthoryear}
+\renewcommand{\refname}{Referencias}
+
+\begin{document}
+
+\title{Integración de NSG en USearch y comparación con HNSW}
+\author{Sebastián Pavel Sánchez Cuno}
+\affiliation{%
+  \institution{Universidad Católica San Pablo}
+  \country{Perú}
+}
+
+\begin{abstract}
+Se implementó NSG en C++ dentro de USearch para comparar su búsqueda de vecinos aproximados con el HNSW original. La construcción de NSG parte de un grafo de vecinos aproximados obtenido con particiones por proyección y refinamiento local. La comparación se hizo con SIFT1M y Fashion-MNIST, usando 50 consultas distintas y solicitando 50 vecinos por consulta. En SIFT1M, NSG obtuvo 95.920\,\% de recall y HNSW obtuvo 95.040\,\%. En Fashion-MNIST, ambos obtuvieron 99.600\,\%. NSG tuvo menor tiempo de construcción en las corridas registradas y HNSW tuvo menor tiempo promedio de consulta en ambos conjuntos.
+\end{abstract}
+
+\keywords{USearch, NSG, HNSW, búsqueda aproximada, recall}
+\maketitle
+
+\section{Propuesta}
+
+El objetivo fue implementar NSG en USearch y comparar sus resultados con el HNSW original de la biblioteca \citep{malkov2020}. NSG usa un grafo dirigido de un solo nivel y un nodo de entrada fijo por índice. Durante su construcción busca conservar enlaces que ayuden a avanzar en distintas direcciones y verifica que todos los nodos sean alcanzables desde la entrada \citep{fu2019}.
+
+\subsection{Arquitectura}
+
+Las funciones de NSG están agrupadas al final de \texttt{index.hpp}. Los dos puntos de entrada son \texttt{nsg\_build()}, que recibe la base y construye el índice, y \texttt{nsg\_search()}, que recibe el índice y un vector de consulta. El índice guarda los vectores, una lista de vecinos salientes por nodo y el ID del nodo de entrada. El ID es la posición del vector en la base. Así se puede usar directamente para comparar con los IDs de referencia del dataset.
+
+El HNSW de USearch se conservó como referencia. En las pruebas de NSG, los programas llaman directamente a \texttt{nsg\_build()} y \texttt{nsg\_search()}. También hay un puente en \texttt{index\_dense.hpp} para construir una copia consultable con NSG a partir de los vectores activos de un índice denso. El puente guarda las claves originales para convertir los IDs internos del grafo en las claves que devuelve al usuario.
+
+\begin{figure}[htbp]
+  \centering
+  \setlength{\fboxsep}{6pt}
+  \begin{tabular}{c}
+    \fbox{\strut Vectores de la base} \\
+    $\downarrow$ \\
+    \fbox{\strut Particiones por proyección y refinamiento local} \\
+    $\downarrow$ \\
+    \fbox{\strut Grafo kNN inicial y elección de la entrada} \\
+    $\downarrow$ \\
+    \fbox{\strut Selección, poda y reparación de enlaces} \\
+    $\downarrow$ \\
+    \fbox{\strut Grafo NSG y nodo de entrada} \\
+    $\downarrow$ \\
+    \fbox{\strut Consulta del grafo y devolución de los IDs}
+  \end{tabular}
+  \caption{Flujo de construcción y consulta de NSG en USearch.}
+  \label{fig:flujo}
+\end{figure}
+
+\subsection{Grafo inicial}
+
+El algoritmo de NSG recibe un grafo kNN como punto de partida \citep{fu2019}. Para generarlo, se hacen varias particiones de los vectores. En cada corte se toman dos puntos y se proyectan los vectores sobre la dirección que los une. Se divide el grupo por la mediana de esa proyección y se repite hasta obtener grupos pequeños. Dentro de cada grupo se calculan las distancias reales. Repetir el proceso con otras direcciones permite que dos puntos que quedaron separados en una partición puedan coincidir en otra.
+
+Después se refinan las listas. Para un nodo se prueban candidatos de las listas de sus vecinos y de los enlaces que apuntan hacia él. Si un candidato mejora la lista, se conserva. Cada ronda lee las listas de la ronda anterior y escribe las nuevas por separado. Esto permite repartir los nodos entre hilos. La inicialización usa semillas fijas para que la generación de candidatos sea reproducible. Esta etapa genera un grafo aproximado y evita una comparación de todos los pares de la base.
+
+\subsection{Construcción y búsqueda}
+
+Primero se calcula el centroide promediando cada coordenada de la base. Se usa ese vector como consulta en el grafo inicial y se toma el mejor nodo encontrado como entrada. Después, para cada nodo se recorre el grafo inicial desde esa entrada. Los IDs descubiertos se juntan con los vecinos kNN del propio nodo, se eliminan duplicados y se ordena la lista por distancia.
+
+La poda recorre esa lista del más cercano al más lejano. Si un candidato está más cerca de un vecino ya aceptado que del nodo central, se descarta. Por ejemplo, para los puntos de una dimensión \(0\), \(1\) y \(2\), si el centro es \(0\) y ya se aceptó \(1\), se descarta \(2\) porque está a distancia \(1\) de ese vecino y a distancia \(2\) del centro. Esta regla favorece enlaces hacia zonas distintas. Al final se recorre el grafo desde la entrada. Si queda un nodo inalcanzable, se busca un nodo cercano que ya sea alcanzable y se agrega una arista hacia el pendiente.
+
+Para consultar se comienza en la entrada y se expande el candidato pendiente más cercano. Se guarda la distancia al descubrir cada nodo y se conserva una lista ordenada de candidatos. Si la lista está llena y un candidato no mejora al último, queda fuera de la lista. El límite de búsqueda usado en los experimentos de NSG fue 400. De esa lista se devuelven hasta los 50 mejores IDs. La siguiente llamada muestra los parámetros de la prueba de NSG.
+
+\begin{verbatim}
+auto index = us::nsg_build(std::move(points), 32, 120, 32);
+auto ids = us::nsg_search(index, query, 50, 400);
+\end{verbatim}
+
+En la primera línea, los parámetros son 32 vecinos para el grafo inicial, 120 candidatos retenidos durante el recorrido de construcción y un máximo de 32 vecinos durante la poda. La reparación puede agregar enlaces adicionales. Se usan hasta ocho hilos en las fases paralelas de construcción. Cada hilo procesa un bloque de nodos y mantiene su propio estado de búsqueda. Las consultas del benchmark se ejecutan una por una.
+
+\subsection{Fragmentos de la implementación}
+
+\paragraph{Poda de conexiones.} En \texttt{nsg\_prune\_neighbors()}, la lista de entrada ya está ordenada por cercanía al centro. Al revisar un candidato, \texttt{distance\_to\_center} guarda su distancia al centro y \texttt{chosen} contiene los vecinos que ya se aceptaron. Este fragmento es la parte que decide si se conserva el candidato.
+
+\begin{verbatim}
+bool passed = true;
+for (std::size_t neighbor : chosen) {
+    if (distance(candidate, neighbor) < distance_to_center) {
+        passed = false;
+        break;
+    }
+}
+if (passed) {
+    chosen.push_back(candidate);
+}
+\end{verbatim}
+
+La comparación se hace con cada vecino aceptado porque cualquiera puede bloquear al candidato. Una vez que se encuentra uno, el \texttt{break} evita seguir calculando distancias. Si pasa todas las comparaciones se agrega a la lista. El bucle exterior se detiene al alcanzar el máximo de vecinos configurado para la poda.
+
+\paragraph{Descarte durante la consulta.} En \texttt{nsg\_search\_graph()}, cada elemento de la lista guarda la distancia a la consulta y el ID. La lista se mantiene ordenada, por lo que \texttt{back()} apunta al candidato más lejano que se está conservando. El siguiente fragmento se ejecuta al evaluar un vecino recién descubierto.
+
+\begin{verbatim}
+if (candidates.size() == limit) {
+    if (!(candidate.first < candidates.back().first)) {
+        continue;
+    }
+    candidates.pop_back();
+}
+\end{verbatim}
+
+Si la lista está llena y el vecino nuevo queda igual o más lejos que el último, se pasa al siguiente vecino. Si es más cercano se quita el último y se inserta el nuevo en su posición ordenada. De esta manera se evita ordenar de nuevo la lista completa después de cada expansión. El estado de visita va por separado: un nodo que se descarta ya fue descubierto y no hace falta volver a medirlo cuando se llega a él por otra arista.
+
+\section{Resultados y comparación}
+
+\subsection{Datos y medición}
+
+Se usaron dos bases completas de ANN-Benchmarks \citep{aumuller2017}. SIFT1M tiene 1\,000\,000 de vectores de 128 dimensiones. Fashion-MNIST tiene 60\,000 vectores de 784 dimensiones. Cada conjunto tiene un archivo de base, otro de consultas y un archivo con los vecinos exactos de referencia. Los archivos binarios conservan el orden de las filas de los datos. Se usó distancia euclidiana al cuadrado en ambos métodos. Elevar la distancia euclidiana al cuadrado conserva el orden de los vecinos.
+
+Para cada conjunto se tomaron las primeras 50 consultas distintas en el orden del archivo. Se guardaron sus posiciones originales para leer las filas correspondientes del archivo de referencia. Se ejecutaron las mismas consultas en HNSW y NSG, solicitando 50 vecinos en cada una. Se cuenta un acierto si el ID devuelto aparece entre los 50 vecinos de referencia de esa consulta. El orden de los IDs devueltos no interviene en esta cuenta. El recall se calculó así:
+
+\[
+  \mathrm{Recall@50} =
+  \frac{\text{total de vecinos de referencia recuperados}}{50 \times 50}
+  \times 100\,\%.
+\]
+
+El cronómetro de indexado cubrió una construcción completa por combinación. En NSG se incluyeron el kNN inicial, la selección de enlaces y la reparación. El tiempo de consulta es el promedio de las 50 búsquedas e incluye obtener los IDs. La carga de archivos y el cálculo del recall quedaron fuera de estos tiempos. Para NSG, el límite de búsqueda se fijó en 400 en ambos datasets. Las consultas se ejecutaron una por una.
+
+\begin{table}[htbp]
+  \caption{Resultados con las bases completas. La negrita indica el mejor valor de cada métrica por dataset. En caso de empate se marcan ambos valores.}
+  \label{tab:resultados}
+  \centering
+  \begin{tabular}{llrrr}
+    \toprule
+    Dataset & Método & Indexado (ms) & Consulta (ms) & Recall@50 (\%) \\
+    \midrule
+    SIFT1M & USearch--HNSW & 634018.570 & \textbf{0.623} & 95.040 \\
+    SIFT1M & USearch--NSG & \textbf{454020.422} & 2.793 & \textbf{95.920} \\
+    Fashion-MNIST & USearch--HNSW & 48702.933 & \textbf{0.657} & \textbf{99.600} \\
+    Fashion-MNIST & USearch--NSG & \textbf{42518.713} & 1.683 & \textbf{99.600} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Discusión}
+
+En SIFT1M, NSG obtuvo 0.880 puntos porcentuales más de recall. Su consulta promedio tomó 2.793 ms frente a 0.623 ms de HNSW, unas 4.5 veces más. En Fashion-MNIST los dos métodos obtuvieron 99.600\,\% de recall. En ese conjunto HNSW también tuvo menor latencia, con 0.657 ms frente a 1.683 ms de NSG. Para las configuraciones medidas, HNSW dio el menor tiempo de consulta en los dos conjuntos.
+
+En NSG, el límite de 400 deja espacio para conservar candidatos que todavía pueden llevar a mejores vecinos. Cada candidato adicional también puede implicar más distancias y más trabajo para mantener la lista ordenada. La tabla muestra el resultado para ese límite. Una medición con otros límites permitiría ver cómo cambia ese equilibrio en cada dataset.
+
+El indexado de NSG tomó cerca de 180 segundos menos en SIFT1M y 6.18 segundos menos en Fashion-MNIST. El tiempo de NSG incluye la construcción del grafo inicial y el trabajo repartido entre hasta ocho hilos. Los tiempos reflejan las condiciones de cada ejecución, incluida la diferencia en el número de hilos de construcción. Para aislar el efecto del algoritmo sobre el tiempo de indexado, habría que repetir las corridas con el mismo número de hilos. En la tabla se reporta una construcción por combinación.
+
+\begin{thebibliography}{9}
+
+\bibitem[Aumüller et al.(2017)]{aumuller2017}
+Martin Aumüller, Erik Bernhardsson y Alexander Faithfull. 2017.
+\emph{ANN-Benchmarks: A Benchmarking Tool for Approximate Nearest Neighbor Algorithms}.
+Similarity Search and Applications.
+\url{https://arxiv.org/abs/1807.05614}
+
+\bibitem[Fu et al.(2019)]{fu2019}
+Cong Fu, Chao Xiang, Changxu Wang y Deng Cai. 2019.
+\emph{Fast Approximate Nearest Neighbor Search With The Navigating Spreading-out Graph}.
+Proceedings of the VLDB Endowment 12, 5, 461--474.
+\url{https://www.vldb.org/pvldb/vol12/p461-fu.pdf}
+
+\bibitem[Malkov y Yashunin(2020)]{malkov2020}
+Yury A. Malkov y Dmitry A. Yashunin. 2020.
+\emph{Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs}.
+IEEE Transactions on Pattern Analysis and Machine Intelligence 42, 4, 824--836.
+\url{https://doi.org/10.1109/TPAMI.2018.2889473}
+
+\end{thebibliography}
+
+\end{document}
+
